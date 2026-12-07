@@ -8,8 +8,10 @@ PID_example.py -- shitcode example PID for result comparison
 D_PID.py -- second-order discrete-time model in canonical form PID, but still simple engine
 Dinamic_PID.py -- inputs from input.txt. Has second-order discrete-time model in canonical form PID and engine.
 input.txt -- input coefs. First 3 -- K, T1, T2 of engine, next 4 - Kp, Ki, Kd and absolute output limit of PID, last one -- Setpoint. Start PV is auto 0.
+Artificial_idiot_PID.py -- inputs from input.txt. Has second-order discrete-time model in canonical form PID and engine.
+input.txt -- input coefs. Instructions are in the file.
 
 in main branch
 
-Artificial_idiot_PID.py -- current working file, inputs from input.txt. Has second-order discrete-time model in canonical form PID and engine.
-input.txt -- input coefs. Instructions are in the file.
+PID2 -- current working file, contains both static and AI PID. Inputs from PID2_input.txt.
+PID2_input.txt -- instructions are in the file.
