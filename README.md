@@ -10,8 +10,10 @@ Dinamic_PID.py -- inputs from input.txt. Has second-order discrete-time model in
 input.txt -- input coefs. First 3 -- K, T1, T2 of engine, next 4 - Kp, Ki, Kd and absolute output limit of PID, last one -- Setpoint. Start PV is auto 0.
 Artificial_idiot_PID.py -- inputs from input.txt. Has second-order discrete-time model in canonical form PID and engine.
 input.txt -- input coefs. Instructions are in the file.
+PID2 -- current working file, contains both static and AI PID. Inputs from PID2_input.txt.
+PID2_input.txt -- instructions are in the file.
 
 in main branch
 
-PID2 -- current working file, contains both static and AI PID. Inputs from PID2_input.txt.
-PID2_input.txt -- instructions are in the file.
+To start use PID3.py file.
+To connect engine by COM-port use instructions in COM0COM.md file
