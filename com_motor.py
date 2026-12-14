@@ -1,6 +1,7 @@
 # Двигун постійного струму, що працює лише через COM-порт
 # Протокол як у serial_link.py
 # Запуск: python com_motor.py, параметри: --help
+# параметри через --help зроблено ШІ
 import argparse
 import math
 import random
@@ -10,32 +11,26 @@ import time
 import serial
 
 from pid_models import load_defaults
+from plant_emulator import Engine
 from serial_link import describe_port, os_port_name, scan_ports
 
 
-class DCMotor:
-    def __init__(self, K, Te, Tm, friction=0.0, umax=None):
-        self.K, self.Te, self.Tm, self.friction, self.umax = K, Te, Tm, friction, umax
-        self.reset()
-
-    def reset(self):
-        self.i = 0.0  # струм
-        self.x = 0.0  # швидкість
-        self.t = 0.0  # модельний час, с
+class Motor:
+    
+    def __init__(self, K, T1, T2, dt, umax=None):
+        self.K, self.T1, self.T2, self.umax = K, T1, T2, umax
+        self.dt = dt
+        self.engine = Engine(K, T1, T2, dt)
+        self.t = 0.0
 
     def step(self, u, dt, load=0.0):
         if self.umax is not None:
             u = max(-self.umax, min(self.umax, u))
-        # підкроки для стійкості; зроблено з ШІ
-        n = max(1, math.ceil(dt / (min(self.Te, self.Tm) / 20)))
-        h = dt / n
-        for _ in range(n):
-            di = (u - self.x - self.i) / self.Te
-            dx = (self.i - load - self.friction * self.x) / self.Tm
-            self.i += h * di
-            self.x += h * dx
+        if dt != self.dt:  # крок змінився (--realtime): нові коефіцієнти, стан зберігається
+            self.engine.update_coefficients(self.K, self.T1, self.T2, dt)
+            self.dt = dt
         self.t += dt
-        return self.K * self.x
+        return self.engine.compute(u - load)
 
 
 def choose_port(p, args):
@@ -82,7 +77,7 @@ def open_port(port, baud):
 
 
 def main():
-    for stream in (sys.stdout, sys.stderr):  # UTF-8 у консолі
+    for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
@@ -93,13 +88,12 @@ def main():
     ap.add_argument("--port", help="порт двигуна")
     ap.add_argument("--baud", type=int, default=int(p["baudrate"]))
     ap.add_argument("--K", type=float, default=p["K"], help="коефіцієнт передачі")
-    ap.add_argument("--Te", type=float, default=p["T2"], help="електрична стала часу, с")
-    ap.add_argument("--Tm", type=float, default=p["T1"], help="механічна стала часу, с")
+    ap.add_argument("--T1", type=float, default=p["T1"], help="перша стала часу, с")
+    ap.add_argument("--T2", type=float, default=p["T2"], help="друга стала часу, с")
     ap.add_argument("--dt", type=float, default=p["dt_real"], help="крок моделі на один запит, с")
     ap.add_argument("--realtime", action="store_true", help="крок = реальний час між запитами")
-    ap.add_argument("--friction", type=float, default=0.0, help="в'язке тертя")
-    ap.add_argument("--umax", type=float, default=None, help="обмеження напруги на двигуні")
-    ap.add_argument("--load", type=float, default=0.0, help="момент навантаження")
+    ap.add_argument("--umax", type=float, default=None, help="обмеження керування на двигуні")
+    ap.add_argument("--load", type=float, default=0.0, help="навантаження (віднімається від керування)")
     ap.add_argument("--load-at", type=float, default=0.0, help="час початку навантаження, с")
     ap.add_argument("--noise", type=float, default=0.0, help="СКВ шуму вимірювання")
     ap.add_argument("--bad-every", type=int, default=0, help="кожна N-та відповідь некоректна")
@@ -111,10 +105,10 @@ def main():
         print("\n".join(describe_port(q) for q in ports) if ports else "COM-портів не знайдено.")
         return
 
-    motor = DCMotor(args.K, args.Te, args.Tm, args.friction, args.umax)
+    motor = Motor(args.K, args.T1, args.T2, args.dt, args.umax)
     port = choose_port(p, args)
     ser = open_port(port, args.baud)
-    info = f"com_motor K={args.K:g} Te={args.Te:g} Tm={args.Tm:g}"
+    info = f"com_motor K={args.K:g} T1={args.T1:g} T2={args.T2:g}"
     print(f"Двигун: {port}, {args.baud} бод")
 
     n, last_rx, last_print, n_print = 0, None, time.monotonic(), 0
@@ -137,7 +131,7 @@ def main():
             if now - last_print >= 1.0 and n:
                 rate = (n - n_print) / (now - last_print)
                 print(f"\rt = {motor.t:7.2f} с  SP = {sp:8.2f}  u = {u:8.2f}  PV = {pv:8.2f}  "
-                      f"i = {motor.i:7.3f}  {rate:5.0f} запитів/с", end="", flush=True)
+                      f"{rate:5.0f} запитів/с", end="", flush=True)
                 last_print, n_print = now, n
             if not line:
                 last_rx = None
