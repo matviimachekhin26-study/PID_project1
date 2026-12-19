@@ -13,6 +13,12 @@ input.txt -- input coefs. Instructions are in the file.
 PID2 -- current working file, contains both static and AI PID. Inputs from PID2_input.txt.
 PID2_input.txt -- instructions are in the file.
 
+in ver3 files
+
+PID3 -- startup file.
+COM0COM.md -- instruction on how to start motor via com0com.
+Project description (in ukrainian).pdf -- for understanding this version of the project.
+
 in main branch
 
 To start use PID3.py file.
