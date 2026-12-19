@@ -1,4 +1,4 @@
-# Цикл керування у фоновому потоці: моделювання або COM-порт
+# Цикл керування у фоновому потоці процесу керування (loop_process.py): моделювання або COM-порт
 import threading
 import time
 from collections import deque
@@ -8,10 +8,24 @@ import numpy as np
 from pid_models import FixedPIDController
 from plant_emulator import Engine
 
+BUFFER_S = 120.0  # історія для графіків, с (вікно можна збільшити до неї)
+CATCH_UP_CHUNK = 200  # найбільше кроків моделювання за один захід
+
 # регулятори у кожному варіанті: (назва, тип)
-CHANNELS = {"nn": [("ПІД з ШІ", "nn")],
+CHANNELS = {"nn": [("ПІД з НМ", "nn")],
             "fixed": [("Фіксований ПІД", "fixed")],
-            "compare": [("ПІД з ШІ", "nn"), ("Фіксований ПІД", "fixed")]}
+            "compare": [("ПІД з НМ", "nn"), ("Фіксований ПІД", "fixed")]}
+
+
+def buffer_size(p, dt):
+    # (запис кожні скільки кроків, довжина буфера): точка кожні ~10 мс
+    record_every = max(1, int(round(0.01 / dt)))
+    return record_every, int(max(p["window"], BUFFER_S) / (dt * record_every)) + 1
+
+
+class RealtimeError(Exception):
+    # цикл не встиг за реальним часом
+    pass
 
 
 class DataBuffer:
@@ -26,9 +40,12 @@ class DataBuffer:
         self.u = [deque(maxlen=maxlen) for _ in range(n_channels)]
         self.gains = [deque(maxlen=maxlen) for _ in range(n_channels)]
         self.mse = [deque(maxlen=maxlen) for _ in range(n_channels)]
+        self.new = None  # список: нові точки ще й складаються для передачі в процес вікна
 
     def add(self, t, sp, pvs, us, gains, ai_time, mses):
         with self.lock:
+            if self.new is not None:
+                self.new.append((t, sp, pvs, us, gains, ai_time, mses))
             self.t.append(t)
             self.sp.append(sp)
             self.ai_time.append(ai_time)
@@ -37,6 +54,12 @@ class DataBuffer:
                 self.u[c].append(us[c])
                 self.gains[c].append(gains[c])
                 self.mse[c].append(mses[c])
+
+    def take_new(self):
+        # точки, додані після минулого виклику
+        with self.lock:
+            rows, self.new = self.new, []
+        return rows
 
     def snapshot(self):
         with self.lock:
@@ -50,21 +73,21 @@ class ControlLoop(threading.Thread):
 
     def __init__(self, p, mode, kind, link=None):
         super().__init__(daemon=True)
-        if mode == "real" and len(CHANNELS[kind]) != 1:  # COM-порт: лише ШІ або фіксований
+        if mode == "real" and len(CHANNELS[kind]) != 1:  # COM-порт: лише НМ або фіксований
             raise ValueError("COM-порт: один регулятор")
         self.p, self.mode, self.kind, self.link = dict(p), mode, kind, link
         self.dt = p["dt"] if mode == "sim" else p["dt_real"]
         self.SP = p["SP"]
+        self.realtime = bool(p.get("realtime", False))  # строга синхронізація: відставання понад допуск = помилка
         self.names = [name for name, _ in CHANNELS[kind]]
 
-        self.record_every = max(1, int(round(0.01 / self.dt)))  # точка кожні ~10 мс
-        maxlen = int(p["window"] / (self.dt * self.record_every)) + 1
+        self.record_every, maxlen = buffer_size(p, self.dt)
         self.data = DataBuffer(len(self.names), maxlen)
 
         self.channels = []  # створюються в run()
         self.steps = 0
         self.sq_err = [0.0] * len(self.names)  # для MSE
-        self._ai_acc = 0.0  # сума часу ШІ між записами
+        self._ai_acc = 0.0  # сума часу НМ між записами
         self.error = None
         self.finished = False  # зупинка за часом
         self._set_end(p.get("time"))
@@ -85,7 +108,7 @@ class ControlLoop(threading.Thread):
             return True
         return False
 
-    # керування з GUI
+    # команди від процесу керування (loop_process._child_main)
     def stop(self):
         self._stop.set()
 
@@ -99,7 +122,7 @@ class ControlLoop(threading.Thread):
         return self._pause.is_set()
 
     def nn_gains(self):
-        # коефіцієнти ПІД з ШІ або None
+        # коефіцієнти ПІД з НМ або None
         with self.lock:
             for ch in self.channels:
                 if not isinstance(ch["ctrl"], FixedPIDController):
@@ -107,7 +130,7 @@ class ControlLoop(threading.Thread):
         return None
 
     def apply(self, v, nn_gains=None):
-        # nn_gains: нові Kp, Ki, Kd ШІ або None
+        # nn_gains: нові Kp, Ki, Kd НМ або None
         with self.lock:
             self.p.update(v)
             self.SP = v["SP"]
@@ -141,10 +164,19 @@ class ControlLoop(threading.Thread):
                                    plant_sign=np.sign(p["K"]) or 1.0)
 
     def _record(self, SP, pvs, us):
-        ai = self._ai_acc / self.record_every  # середній час ШІ між записами
+        ai = self._ai_acc / self.record_every  # середній час НМ між записами
         self._ai_acc = 0.0
         mses = [s / self.steps for s in self.sq_err]
         self.data.add(self.steps * self.dt, SP, pvs, us, [ch["ctrl"].gains() for ch in self.channels], ai, mses)
+
+    def _check_lag(self, due, now):
+        # due: коли крок мав відбутися; у строгому режимі відставання понад допуск зупиняє цикл
+        lag = now - due
+        tol = self.p.get("rt_tol", 20.0) / 1000
+        if self.realtime and lag > tol:
+            raise RealtimeError(f"ПІД відстає від реального часу на {lag * 1000:.1f} мс "
+                                f"(допуск {tol * 1000:g} мс), крок {self.steps + 1}, "
+                                f"t = {(self.steps + 1) * self.dt:.3f} с")
 
     def _wait_paused(self):
         start = time.perf_counter()
@@ -168,6 +200,8 @@ class ControlLoop(threading.Thread):
                 self._run_sim()
             else:
                 self._run_real()
+        except RealtimeError as exc:
+            self.error = str(exc)
         except ConnectionError as exc:
             self.error = f"Зв'язок втрачено: {exc}"
         except Exception as exc:
@@ -197,17 +231,23 @@ class ControlLoop(threading.Thread):
             if self._pause.is_set():
                 start += self._wait_paused()
                 continue
-            todo = int((time.perf_counter() - start) / self.dt) - done
-            if todo > 500:  # зроблено з ШІ
-                start += (todo - 500) * self.dt
-                todo = 500
+            behind = int((time.perf_counter() - start) / self.dt) - done
+            # кроки не відкидаються: відставання доганяється частинами, щоб не тримати замок довго
+            todo = min(behind, CATCH_UP_CHUNK)
             with self.lock:
-                for _ in range(todo):
+                for i in range(todo):
                     if self._time_is_up():
                         break
+                    if self.realtime:  # крок done+i мав відбутися в момент start + (done+i+1)·dt
+                        self._check_lag(start + (done + i + 1) * self.dt, time.perf_counter())
                     self._sim_step()
             done += todo
-            time.sleep(0.005)
+            if behind > todo:
+                time.sleep(0)  # з відставанням без сну, лише віддати GIL
+            elif self.realtime:  # точно до наступного кроку
+                time.sleep(max(0.0, start + (done + 1) * self.dt - time.perf_counter()))
+            else:
+                time.sleep(0.005)
 
     def _run_real(self):
         # обмін з об'єктом кожні dt_real
@@ -223,9 +263,13 @@ class ControlLoop(threading.Thread):
                     self._wait_paused()
                     next_t = time.perf_counter()
                     continue
+                self._check_lag(next_t, time.perf_counter())
                 with self.lock:
                     SP = self.SP
-                    pv = self.link.exchange(SP, u, timeout)  # None: тайм-аут або некоректні дані
+                    pv = self.link.exchange(SP, u, timeout)  # надсилається "SP,u"; None: тайм-аут або некоректні дані
+                    if pv is None and self.realtime:  # крок без PV був би пропущений
+                        raise RealtimeError(f"Немає відповіді об'єкта на кроці {self.steps + 1} "
+                                            f"(t = {(self.steps + 1) * self.dt:.3f} с): крок пропущено")
                     if pv is not None:
                         ch["pv"] = pv
                         self.steps += 1
@@ -240,7 +284,7 @@ class ControlLoop(threading.Thread):
                 delay = next_t - time.perf_counter()
                 if delay > 0:
                     time.sleep(delay)
-                else:
+                elif not self.realtime:  # без синхронізації розклад зсувається; у строгому режимі _check_lag
                     next_t = time.perf_counter()  # зроблено з ШІ
         finally:
             if self.link.is_open():  # при зупинці нульове керування; зроблено з ШІ

@@ -1,5 +1,5 @@
 # Двигун постійного струму, що працює лише через COM-порт
-# Протокол як у serial_link.py
+# Протокол як у serial_link.py: запит "SP,u" (просто "u" теж приймається), відповідь "PV"
 # Запуск: python com_motor.py, параметри: --help
 # параметри через --help зроблено ШІ
 import argparse
@@ -12,7 +12,8 @@ import serial
 
 from pid_models import load_defaults
 from plant_emulator import Engine
-from serial_link import describe_port, os_port_name, scan_ports
+from serial_link import (DRIVER_DEFAULTS, FLOW_NAMES, NEWLINES, describe_port, driver_settings, frame_text,
+                         open_serial, scan_ports)
 
 
 class Motor:
@@ -63,12 +64,12 @@ def choose_port(p, args):
         sys.exit("Некоректний вибір.")
 
 
-def open_port(port, baud):
+def open_port(port, baud, settings):
     # чекає, доки порт відкриється
     warned = False
     while True:
         try:
-            return serial.Serial(os_port_name(port), baud, timeout=0.5)
+            return open_serial(port, baud, settings, timeout=0.5, write_timeout=None)
         except (serial.SerialException, OSError) as exc:
             if not warned:
                 print(f"Не вдалося відкрити {port}: {exc}")
@@ -87,6 +88,12 @@ def main():
     ap.add_argument("--list", action="store_true", help="показати знайдені порти і вийти")
     ap.add_argument("--port", help="порт двигуна")
     ap.add_argument("--baud", type=int, default=int(p["baudrate"]))
+    drv = driver_settings(p)  # має збігатися з «Параметрами драйвера» в PID4.py
+    ap.add_argument("--bytesize", type=int, choices=[5, 6, 7, 8], default=drv["bytesize"], help="біти даних")
+    ap.add_argument("--parity", choices=list("NEOMS"), default=drv["parity"], help="парність")
+    ap.add_argument("--stopbits", type=float, choices=[1, 1.5, 2], default=drv["stopbits"], help="стоп-біти")
+    ap.add_argument("--flow", choices=list(FLOW_NAMES), default=drv["flow"], help="керування потоком")
+    ap.add_argument("--newline", choices=list(NEWLINES), default=drv["newline"], help="кінець рядка відповіді")
     ap.add_argument("--K", type=float, default=p["K"], help="коефіцієнт передачі")
     ap.add_argument("--T1", type=float, default=p["T1"], help="перша стала часу, с")
     ap.add_argument("--T2", type=float, default=p["T2"], help="друга стала часу, с")
@@ -107,63 +114,76 @@ def main():
 
     motor = Motor(args.K, args.T1, args.T2, args.dt, args.umax)
     port = choose_port(p, args)
-    ser = open_port(port, args.baud)
+    settings = dict(DRIVER_DEFAULTS, bytesize=args.bytesize, parity=args.parity, flow=args.flow,
+                    newline=args.newline, stopbits=int(args.stopbits) if args.stopbits != 1.5 else 1.5)
+    nl = NEWLINES[args.newline].encode("ascii")
+    ser = open_port(port, args.baud, settings)
     info = f"com_motor K={args.K:g} T1={args.T1:g} T2={args.T2:g}"
-    print(f"Двигун: {port}, {args.baud} бод")
+    print(f"Двигун: {port}, {args.baud} бод, {frame_text(settings)}, кінець рядка {args.newline}")
 
     n, last_rx, last_print, n_print = 0, None, time.monotonic(), 0
-    sp = u = pv = 0.0
+    u = pv = 0.0
+    buf = b""
     try:
         while True:
             try:
-                line = ser.readline()
+                data = ser.read(ser.in_waiting or 1)
             except (serial.SerialException, OSError) as exc:
                 print(f"\nЗв'язок через {port} втрачено: {exc}")
                 try:
                     ser.close()
                 except (serial.SerialException, OSError):
                     pass
-                ser = open_port(port, args.baud)
+                ser = open_port(port, args.baud, settings)
+                buf = b""
                 print(f"Порт {port} знову відкрито.")
                 continue
 
             now = time.monotonic()
             if now - last_print >= 1.0 and n:
                 rate = (n - n_print) / (now - last_print)
-                print(f"\rt = {motor.t:7.2f} с  SP = {sp:8.2f}  u = {u:8.2f}  PV = {pv:8.2f}  "
+                print(f"\rt = {motor.t:7.2f} с  u = {u:8.2f}  PV = {pv:8.2f}  "
                       f"{rate:5.0f} запитів/с", end="", flush=True)
                 last_print, n_print = now, n
-            if not line:
+            if not data:  # 0,5 с без запитів
                 last_rx = None
                 continue
 
-            text = line.decode("ascii", errors="replace").strip()
-            if text == "?":
-                ser.write(f"MOTOR,{info}\n".encode("ascii"))
-                continue
-            try:
-                sp, u = map(float, text.split(","))
-                if not (math.isfinite(sp) and math.isfinite(u)):
-                    raise ValueError
-            except ValueError:
-                print(f"\nНекоректний запит: {text[:40]!r}")
-                continue
+            buf += data.replace(b"\r", b"\n")  # будь-який кінець рядка
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                text = line.decode("ascii", errors="replace").strip()
+                if not text:
+                    continue
+                if text == "?":
+                    ser.write(f"MOTOR,{info}".encode("ascii") + nl)
+                    continue
+                try:
+                    values = text.split(",")
+                    if len(values) not in (1, 2):
+                        raise ValueError
+                    u = float(values[-1])  # у "SP,u" двигуну потрібне лише u, SP ігнорується
+                    if not math.isfinite(u):
+                        raise ValueError
+                except ValueError:
+                    print(f"\nНекоректний запит: {text[:40]!r}")
+                    continue
 
-            dt = args.dt
-            if args.realtime and last_rx is not None:
-                dt = min(max(now - last_rx, 1e-4), 0.1)
-            last_rx = now
+                dt = args.dt
+                if args.realtime and last_rx is not None:
+                    dt = min(max(now - last_rx, 1e-4), 0.1)
+                last_rx = now
 
-            load = args.load if motor.t >= args.load_at else 0.0
-            pv = motor.step(u, dt, load) + (random.gauss(0.0, args.noise) if args.noise else 0.0)
-            n += 1
+                load = args.load if motor.t >= args.load_at else 0.0
+                pv = motor.step(u, dt, load) + (random.gauss(0.0, args.noise) if args.noise else 0.0)
+                n += 1
 
-            if args.drop_every and n % args.drop_every == 0:
-                continue
-            if args.bad_every and n % args.bad_every == 0:
-                ser.write(b"#ERR\n")
-                continue
-            ser.write(f"{pv:.6f}\n".encode("ascii"))
+                if args.drop_every and n % args.drop_every == 0:
+                    continue
+                if args.bad_every and n % args.bad_every == 0:
+                    ser.write(b"#ERR" + nl)
+                    continue
+                ser.write(f"{pv:.6f}".encode("ascii") + nl)
     except KeyboardInterrupt:
         print("\nДвигун зупинено.")
     finally:

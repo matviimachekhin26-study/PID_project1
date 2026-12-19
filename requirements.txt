@@ -1,0 +1,5 @@
+# перевірено з цими версіями (Python 3.14, Windows 11)
+numpy>=2.0        # 2.5.4
+matplotlib>=3.8   # 3.11.2
+torch>=2.0        # 2.15.0+cpu
+pyserial>=3.5     # 3.5

@@ -46,7 +46,7 @@ class FixedPIDController:
         self.lim, self.dt = lim, dt
         self.pid = CanonicalPID(Kp, Ki, 0.0, -lim, lim, dt)  # на першому кроці Kd = 0
         self.k = 0
-        self.ai_time = 0.0  # ШІ немає
+        self.ai_time = 0.0  # НМ немає
 
     def gains(self):
         return self.Kp, self.Ki, self.Kd

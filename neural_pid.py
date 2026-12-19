@@ -56,7 +56,7 @@ class NeuralPIDController:
         self.last_gains = (Kp, Ki, Kd)
         self.last_x = torch.zeros(4)
         self.K_min, self.K_max = np.array(K_min, dtype=float), np.array(K_max, dtype=float)
-        self.ai_time = 0.0  # час ШІ на кроці, с
+        self.ai_time = 0.0  # час НМ на кроці, с
 
     # зміна параметрів на паузі
     def set_lim(self, lim):

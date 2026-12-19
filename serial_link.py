@@ -1,5 +1,6 @@
 # Обмін з COM-портом через PySerial
-# Протокол: запит "SP,u", відповідь "PV"; перевірка зв'язку: запит "?", відповідь "MOTOR,..."
+# Протокол: запит "SP,u" (уставка, керування; роздільник кома), відповідь "PV"; перевірка зв'язку: запит "?", відповідь "MOTOR,..."
+# Рядки закінчуються обраним символом (LF, CRLF або CR); прийом розуміє будь-який з них
 import math
 import queue
 import re
@@ -10,8 +11,54 @@ import time
 import serial
 import serial.tools.list_ports
 
-PROBE_REQUEST = b"?\n"
+PROBE_REQUEST = "?"
 PROBE_PREFIX = "MOTOR"
+
+# параметри драйвера порту (ключі як у .pid3_defaults)
+DRIVER_DEFAULTS = {"bytesize": 8, "parity": "N", "stopbits": 1, "flow": "none",
+                   "dtr": True, "rts": True, "newline": "LF", "write_timeout": 0.5}
+PARITY_NAMES = {"N": "Немає", "E": "Парна (Even)", "O": "Непарна (Odd)", "M": "Mark (1)", "S": "Space (0)"}
+FLOW_NAMES = {"none": "Немає", "rtscts": "RTS/CTS (апаратне)", "xonxoff": "XON/XOFF (програмне)",
+              "dsrdtr": "DSR/DTR (апаратне)"}
+NEWLINES = {"LF": "\n", "CRLF": "\r\n", "CR": "\r"}
+
+
+def driver_settings(p=None):
+    # параметри драйвера з базових значень, відсутні беруться типові
+    s = dict(DRIVER_DEFAULTS)
+    s.update({k: p[k] for k in DRIVER_DEFAULTS if p and k in p})
+    s["bytesize"] = int(s["bytesize"])
+    s["stopbits"] = float(s["stopbits"])
+    s["stopbits"] = int(s["stopbits"]) if s["stopbits"].is_integer() else s["stopbits"]
+    s["dtr"], s["rts"] = bool(s["dtr"]), bool(s["rts"])
+    return s
+
+
+def frame_text(s):
+    # коротко: 8N1, RTS/CTS
+    text = f"{s['bytesize']}{s['parity']}{s['stopbits']:g}"
+    return text + (f", {s['flow'].upper()}" if s["flow"] != "none" else "")
+
+
+def open_serial(port, baudrate, s, timeout, write_timeout="settings"):
+    # відкриття порту з параметрами драйвера
+    ser = serial.Serial()
+    ser.port = os_port_name(port)
+    ser.baudrate = int(baudrate)
+    ser.bytesize = int(s["bytesize"])
+    ser.parity = s["parity"]
+    ser.stopbits = s["stopbits"]
+    ser.xonxoff = s["flow"] == "xonxoff"
+    ser.rtscts = s["flow"] == "rtscts"
+    ser.dsrdtr = s["flow"] == "dsrdtr"
+    ser.timeout = timeout
+    ser.write_timeout = s["write_timeout"] if write_timeout == "settings" else write_timeout
+    if not ser.rtscts:  # стан лінії, якою не керує потік
+        ser.rts = s["rts"]
+    if not ser.dsrdtr:
+        ser.dtr = s["dtr"]
+    ser.open()
+    return ser
 
 
 def os_port_name(name):
@@ -112,7 +159,8 @@ class SerialLink:
     ERROR = "Помилка"
     TIMEOUT = "Тайм-аут"
 
-    def __init__(self):
+    def __init__(self, settings=None):
+        self.settings = driver_settings(settings)  # діють з наступного підключення
         self.ser = None
         self.rx = queue.Queue()
         self._stop = threading.Event()
@@ -122,6 +170,7 @@ class SerialLink:
         self.status, self.message = self.OFF, ""
         self.bad_lines = 0
         self.timeouts = 0
+        self._need_sync = False  # після тайм-ауту в черзі можуть бути запізнілі відповіді
 
         self.port_name = ""
         self.device_info = ""  # відповідь на "?"
@@ -149,7 +198,7 @@ class SerialLink:
     def connect(self, port, baudrate, probe=True):
         self.disconnect()
         try:
-            self.ser = serial.Serial(os_port_name(port), int(baudrate), timeout=0.1, write_timeout=0.5)
+            self.ser = open_serial(port, baudrate, self.settings, timeout=0.1)
         except (serial.SerialException, ValueError, OSError) as exc:
             self.ser = None
             self._set(self.ERROR, f"не вдалося відкрити {port}: {exc}")
@@ -158,11 +207,12 @@ class SerialLink:
         self.port_name = port
         self.rx = queue.Queue()
         self.bad_lines = self.timeouts = 0
+        self._need_sync = False
         self._stop.clear()
         self._lost.clear()
         self._thread = threading.Thread(target=self._reader, daemon=True)
         self._thread.start()
-        self._set(self.OK, f"{port}, {int(baudrate)} бод")
+        self._set(self.OK, self._port_text())
         if probe:
             self.probe()
         return True
@@ -185,14 +235,21 @@ class SerialLink:
         self._set(self.ERROR, "двигун не знайдено")
         return None
 
+    def _port_text(self):
+        dev = f"; двигун: {self.device_info}" if self.device_info else ""
+        return f"{self.port_name}, {self.ser.baudrate} бод, {frame_text(self.settings)}{dev}"
+
+    def _send(self, text):
+        self.ser.write((text + NEWLINES[self.settings["newline"]]).encode("ascii"))
+
     def probe(self, timeout=1.0):
         # перевірка зв'язку
-        port, baud = self.port_name, self.ser.baudrate
+        port = self.port_name
         self.device_info = ""
         while not self.rx.empty():
             self.rx.get_nowait()
         try:
-            self.ser.write(PROBE_REQUEST)
+            self._send(PROBE_REQUEST)
         except (serial.SerialException, OSError) as exc:
             self._set(self.ERROR, f"помилка запису: {exc}")
             return False
@@ -207,7 +264,7 @@ class SerialLink:
                 break
             if line.startswith(PROBE_PREFIX):
                 self.device_info = line.split(",", 1)[1].strip() if "," in line else line
-                self._set(self.OK, f"{port}, {baud} бод; двигун: {self.device_info}")
+                self._set(self.OK, self._port_text())
                 return True
         self._set(self.TIMEOUT, f"{port}: двигун не відповідає")
         return False
@@ -238,32 +295,77 @@ class SerialLink:
                 return
             if not data:
                 continue
-            buf += data  # зроблено з ШІ
+            buf += data.replace(b"\r", b"\n")  # будь-який кінець рядка; зроблено з ШІ
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
-                self.rx.put(line.decode("ascii", errors="replace").strip())
+                line = line.strip()
+                if line:  # CRLF дає порожній рядок
+                    self.rx.put(line.decode("ascii", errors="replace"))
+
+    def _send_barrier(self):
+        # запит "?" як бар'єр: двигун відповідає по черзі, тож усе до "MOTOR,..." запізніле
+        try:
+            self._send(PROBE_REQUEST)
+        except (serial.SerialException, OSError) as exc:
+            self._set(self.ERROR, f"помилка запису: {exc}")
+            raise ConnectionError(str(exc))
+        self._need_sync = True
+
+    def _get_line(self, deadline):
+        # наступний рядок до deadline; None: тайм-аут
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        try:
+            return self.rx.get(timeout=left)
+        except queue.Empty:
+            return None
+
+    def _sync(self, timeout):
+        # відкидає запізнілі відповіді до відповіді на "?"
+        deadline = time.monotonic() + timeout
+        while True:
+            line = self._get_line(deadline)
+            if line is None:
+                return False
+            if line.startswith(PROBE_PREFIX):
+                self._need_sync = False
+                return True
+
+    def _timeout(self, timeout, what):
+        if self._lost.is_set():
+            raise ConnectionError(self.get_status()[1])
+        self.timeouts += 1
+        self._set(self.TIMEOUT, f"{what} {timeout:g} с (усього {self.timeouts})")
 
     def exchange(self, setpoint, control, timeout):
-        # обмін SP,u та PV; None: тайм-аут або некоректні дані
+        # надсилає "SP,u", чекає PV; None: тайм-аут або некоректні дані
         if not self.is_open():
             raise ConnectionError(self.get_status()[1] if self._lost.is_set() else "порт не відкрито")
+
+        if self._need_sync and not self._sync(timeout):
+            # двигун досі мовчить: запит не надсилається, бар'єр ще раз
+            self._timeout(timeout, "немає відповіді")
+            self._send_barrier()
+            return None
 
         while not self.rx.empty():  # старі відповіді відкидаються; зроблено з ШІ
             self.rx.get_nowait()
 
         try:
-            self.ser.write(f"{setpoint:.4f},{control:.4f}\n".encode("ascii"))
+            self._send(f"{setpoint:.4f},{control:.4f}")
         except (serial.SerialException, OSError) as exc:
             self._set(self.ERROR, f"помилка запису: {exc}")
             raise ConnectionError(str(exc))
 
-        try:
-            line = self.rx.get(timeout=timeout)
-        except queue.Empty:
-            if self._lost.is_set():
-                raise ConnectionError(self.get_status()[1])
-            self.timeouts += 1
-            self._set(self.TIMEOUT, f"немає відповіді {timeout:g} с (усього {self.timeouts})")
+        deadline = time.monotonic() + timeout
+        line = self._get_line(deadline)
+        while line is not None and line.startswith(PROBE_PREFIX):
+            line = self._get_line(deadline)  # зайва відповідь на повторний "?"
+        if line is None:
+            self._timeout(timeout, "немає відповіді")
+            if self.device_info:  # бар'єр лише для двигуна, що відповідає на "?"
+                self._send_barrier()
             return None
 
         try:
@@ -275,6 +377,5 @@ class SerialLink:
             self._set(self.ERROR, f"некоректні дані: {line[:30]!r} (усього {self.bad_lines})")
             return None
 
-        dev = f"; двигун: {self.device_info}" if self.device_info else ""
-        self._set(self.OK, f"{self.port_name}, {self.ser.baudrate} бод{dev}")
+        self._set(self.OK, self._port_text())
         return value
